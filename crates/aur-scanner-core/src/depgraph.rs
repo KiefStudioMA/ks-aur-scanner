@@ -537,8 +537,9 @@ pub async fn resolve(
 ///
 /// A name the AUR does not return is NOT assumed to be an official package. It is
 /// trusted as `Repo` only when `repo` confirms a sync database (or an installed
-/// package) satisfies it; otherwise AUR packages that `provide` it are expanded
-/// and scanned; otherwise it is `Unresolved` and fails the gate.
+/// package) satisfies it; otherwise AUR packages that `provide` it (found by the
+/// AUR search, or already in the tree) are expanded and scanned; otherwise it is
+/// `Unresolved` and fails the gate.
 pub async fn resolve_with(
     source: &dyn PackageInfoSource,
     repo: &dyn RepoLookup,
@@ -704,34 +705,55 @@ pub async fn resolve_with(
         }
     }
 
-    // A virtual node is only as good as the providers that really declare it.
+    let mut notes: Vec<String> = Vec::new();
+
+    // A virtual node is only as good as the providers that really declare it:
+    // the search's candidates, plus any AUR package already in the tree that
+    // declares it. The AUR's provides search returns nothing for a name with
+    // capital letters (`libldacBT_dec.so`, declared by `libldacdec`), and a
+    // helper fills such a name from the package it is already building.
+    let declares = |pn: &PackageNode, vname: &str| {
+        pn.source == PackageSource::Aur && pn.provides.iter().any(|pr| dep_name(pr) == vname)
+    };
     let provided: Vec<String> = nodes
         .values()
         .filter(|n| n.source == PackageSource::Provided)
         .map(|n| n.name.clone())
         .collect();
     for vname in provided {
-        let keep: Vec<String> = nodes[&vname]
-            .depends
+        let searched = &nodes[&vname].depends;
+        let search_found_none = searched.is_empty();
+        let mut keep: Vec<String> = searched
             .iter()
-            .filter(|p| {
-                nodes.get(*p).is_some_and(|pn| {
-                    pn.source == PackageSource::Aur
-                        && pn.provides.iter().any(|pr| dep_name(pr) == vname)
-                })
-            })
+            .filter(|p| nodes.get(*p).is_some_and(|pn| declares(pn, &vname)))
             .cloned()
             .collect();
+        keep.extend(
+            nodes
+                .values()
+                .filter(|pn| pn.name != vname && declares(pn, &vname))
+                .map(|pn| pn.name.clone()),
+        );
+        keep.sort();
+        keep.dedup();
         let node = nodes.get_mut(&vname).expect("collected from nodes");
         if keep.is_empty() {
             node.source = PackageSource::Unresolved;
             node.depends.clear();
-            node.note = Some(
+            node.note = Some(if search_found_none {
+                NO_PROVIDER.to_string()
+            } else {
                 "AUR search listed candidates but none declare it in provides=; \
                  not in the official repos either"
-                    .to_string(),
-            );
+                    .to_string()
+            });
         } else {
+            if search_found_none {
+                notes.push(format!(
+                    "{vname} is provided by {} from the dependency tree (the AUR search does not find it)",
+                    keep.join(", ")
+                ));
+            }
             node.ambiguous = keep.len() > 1;
             node.depends = keep;
         }
@@ -745,7 +767,6 @@ pub async fn resolve_with(
     }
 
     // Version constraints: recorded and checked against what the AUR offers.
-    let mut notes: Vec<String> = Vec::new();
     for e in &edges {
         let Some(c) = &e.constraint else { continue };
         let Some(target) = nodes.get(&e.to) else {
@@ -808,6 +829,8 @@ pub async fn resolve_with(
         notes,
     })
 }
+
+const NO_PROVIDER: &str = "not in the official repos (pacman) and no AUR package provides it";
 
 /// Classify a name the AUR did not return by name. Returns the node and any AUR
 /// provider names to expand next.
@@ -897,12 +920,9 @@ async fn classify_non_aur(
         .collect();
     candidates.sort();
     candidates.dedup();
-    if candidates.is_empty() {
-        return Ok((
-            unresolved("not in the official repos (pacman) and no AUR package provides it".into()),
-            Vec::new(),
-        ));
-    }
+    // No candidates still yields a virtual node: a package elsewhere in the tree
+    // may declare it (see `resolve_with`), and if none does it becomes
+    // unresolved there.
     if candidates.len() > MAX_PROVIDERS {
         truncated.push(name.to_string());
         candidates.truncate(MAX_PROVIDERS);
@@ -1305,6 +1325,82 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(graph.nodes["virt"].source, PackageSource::Unresolved);
+        assert!(!graph.blocking_issues().is_empty());
+    }
+
+    /// The live AUR's provides search returns nothing for a name with capital
+    /// letters, even when a package declares it.
+    struct CaseBlindSource(FakeSource);
+    #[async_trait::async_trait]
+    impl PackageInfoSource for CaseBlindSource {
+        async fn info_batch(&self, n: &[&str]) -> Result<Vec<AurPackageInfo>> {
+            self.0.info_batch(n).await
+        }
+        async fn find_providers(&self, n: &str) -> Result<Vec<String>> {
+            if n.chars().any(|c| c.is_ascii_uppercase()) {
+                return Ok(Vec::new());
+            }
+            self.0.find_providers(n).await
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_in_the_tree_satisfies_a_name_the_search_misses() {
+        // pipewire-audio-ldac depends on libldacdec and on libldacBT_dec.so,
+        // which libldacdec declares. The soname sorts first, so it is
+        // classified before libldacdec's node exists.
+        let mut dec = info("libdec", &[], &[], Some("x"));
+        dec.provides = vec!["libDEC_dec.so".into()];
+        let source = CaseBlindSource(src(vec![
+            info("app", &["libdec", "libDEC_dec.so"], &[], Some("a")),
+            dec,
+        ]));
+        let graph = resolve_with(
+            &source,
+            &FakeRepo::default(),
+            &["app".to_string()],
+            &ResolveOptions::default(),
+        )
+        .await
+        .unwrap();
+        let v = &graph.nodes["libDEC_dec.so"];
+        assert_eq!(v.source, PackageSource::Provided);
+        assert_eq!(v.depends, vec!["libdec"]);
+        assert!(!v.ambiguous);
+        assert!(
+            graph.blocking_issues().is_empty(),
+            "{:?}",
+            graph.blocking_issues()
+        );
+        assert!(
+            graph
+                .notes
+                .iter()
+                .any(|n| n.contains("libDEC_dec.so is provided by libdec from the dependency tree")),
+            "{:?}",
+            graph.notes
+        );
+        assert_eq!(topo_order(&graph), vec!["libdec", "app"]);
+    }
+
+    #[tokio::test]
+    async fn a_name_nobody_in_the_tree_declares_stays_unresolved() {
+        let source = CaseBlindSource(src(vec![
+            info("app", &["libdec", "libDEC_dec.so"], &[], Some("a")),
+            info("libdec", &[], &[], Some("x")),
+        ]));
+        let graph = resolve_with(
+            &source,
+            &FakeRepo::default(),
+            &["app".to_string()],
+            &ResolveOptions::default(),
+        )
+        .await
+        .unwrap();
+        let v = &graph.nodes["libDEC_dec.so"];
+        assert_eq!(v.source, PackageSource::Unresolved);
+        assert_eq!(v.note.as_deref(), Some(NO_PROVIDER));
+        assert!(v.depends.is_empty());
         assert!(!graph.blocking_issues().is_empty());
     }
 
