@@ -1758,6 +1758,12 @@ pub fn get_builtin_rules() -> Vec<Rule> {
                 Pattern::Regex {
                     pattern: r#"(?-i:\bbc1[02-9ac-hj-np-z]{11,71}\b)"#.to_string(),
                 },
+                // Bare Nano (XNO) address (`nano_...`, legacy `xrb_...`): the
+                // prefix plus 60 characters of Nano's own base32 alphabet (no
+                // 0, 2, l or v) is as distinctive as the bc1 shape above.
+                Pattern::Regex {
+                    pattern: r#"(?-i:\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b)"#.to_string(),
+                },
             ],
             file_types: vec![FileType::Pkgbuild, FileType::InstallScript],
             recommendation: "Wallet addresses in packages are highly suspicious".to_string(),
@@ -3377,6 +3383,45 @@ mod tests {
             matches.iter().any(|m| m.rule_id == "CRYPTO-003"),
             "bare Monero address should trip CRYPTO-003: {matches:?}"
         );
+    }
+
+    #[test]
+    fn bare_nano_address_detected_without_keyword() {
+        // A clipper or miner payout config can carry a bare Nano (XNO)
+        // address; both the current `nano_` and the legacy `xrb_` prefix
+        // must trip CRYPTO-003.
+        let engine = RuleEngine::default();
+        for addr in [
+            "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3",
+            "xrb_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3",
+            "PAYOUT=nano_1111111111111111111111111111111111111111111111111111hifc8npp",
+        ] {
+            let matches = engine.match_content(addr, FileType::Pkgbuild);
+            assert!(
+                matches.iter().any(|m| m.rule_id == "CRYPTO-003"),
+                "bare Nano address should trip CRYPTO-003 in {addr:?}: {matches:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nano_editor_lookalikes_do_not_trip_crypto003() {
+        // The `nano` text editor is everywhere in PKGBUILDs and install
+        // scripts; only the full 65-character address shape may match.
+        let engine = RuleEngine::default();
+        for benign in [
+            "depends=('nano' 'vim')",
+            "EDITOR=nano_wrapper",
+            "install -Dm644 nano_syntax_highlighting.nanorc \"$pkgdir/usr/share/nano/\"",
+            // one character short of a real address
+            "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr",
+        ] {
+            let matches = engine.match_content(benign, FileType::Pkgbuild);
+            assert!(
+                !matches.iter().any(|m| m.rule_id == "CRYPTO-003"),
+                "benign nano text tripped CRYPTO-003 in {benign:?}: {matches:?}"
+            );
+        }
     }
 
     #[test]

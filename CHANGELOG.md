@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `CRYPTO-003` also flags a bare Nano (XNO) address (`nano_...` or the legacy
+  `xrb_...` prefix, 65 characters in Nano's base32 alphabet), the same way it
+  already flags a bare Monero or `bc1` Bitcoin address. Text about the `nano`
+  editor does not match.
+
 ## [4.0.0-rc.1] - 2026-11-18
 
 First 4.0.0 release candidate. No new detection codes. It moves timestamps off
